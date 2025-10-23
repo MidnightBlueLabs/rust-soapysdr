@@ -17,6 +17,7 @@ readme = "README.md"
 exclude = ["shell.nix"]
 
 [dependencies]
+bitflags = "2.10.0"
 soapysdr-sys = { version = "0.7.5", path = "./soapysdr-sys" }
 num-complex = "0.4"
 log = { version = "0.4", optional = true }

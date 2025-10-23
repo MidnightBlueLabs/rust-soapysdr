@@ -1,3 +1,4 @@
+use bitflags::bitflags;
 use soapysdr_sys::*;
 pub use soapysdr_sys::SoapySDRRange as Range;
 use std::slice;
@@ -95,6 +96,33 @@ impl From<Direction> for c_int {
     fn from(f: Direction) -> c_int {
         f as c_int
     }
+}
+
+bitflags! {
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct StreamFlags: i32 {
+        const END_BURST      = SOAPY_SDR_END_BURST      as i32;
+        // Not sure if it is better to have HAS_TIME here or not.
+        // The information is available in the time field of StreamResult anyway.
+        //const HAS_TIME       = SOAPY_SDR_HAS_TIME       as i32;
+        const END_ABRUPT     = SOAPY_SDR_END_ABRUPT     as i32;
+        const ONE_PACKET     = SOAPY_SDR_ONE_PACKET     as i32;
+        const MORE_FRAGMENTS = SOAPY_SDR_MORE_FRAGMENTS as i32;
+        const WAIT_TRIGGER   = SOAPY_SDR_WAIT_TRIGGER   as i32;
+    }
+}
+
+/// Return value of read_with_stream_result.
+pub struct StreamResult {
+    /// Number of samples read.
+    /// This may be smaller than the size of the arrays passed to read_with_stream_result.
+    pub len: usize,
+    /// Flags.
+    pub flags: StreamFlags,
+    /// Timestamp.
+    /// None if timestamp is not available,
+    /// i.e. if the SOAPY_SDR_HAS_TIME flag was not set.
+    pub time: Option<i64>,
 }
 
 struct DeviceInner {
@@ -993,11 +1021,13 @@ impl<E: StreamSample> RxStream<E> {
     ///
     /// `buffers` contains one destination slice for each channel of this stream.
     ///
-    /// Returns the number of samples read, which may be smaller than the size of the passed arrays.
+    /// Returns a StreamResult which includes the number of samples read
+    /// (which may be smaller than the size of the passed arrays),
+    /// returned flags and timestamp if available.
     ///
     /// # Panics
     ///  * If `buffers` is not the same length as the `channels` array passed to `Device::rx_stream`.
-    pub fn read(&mut self, buffers: &mut [&mut [E]], timeout_us: i64) -> Result<usize, Error> {
+    pub fn read_with_stream_result(&mut self, buffers: &mut [&mut [E]], flags: StreamFlags, timeout_us: i64) -> Result<StreamResult, Error> {
         unsafe {
             assert!(buffers.len() == self.nchannels);
 
@@ -1006,7 +1036,7 @@ impl<E: StreamSample> RxStream<E> {
             //TODO: avoid this allocation
             let buf_ptrs = buffers.iter().map(|b| b.as_ptr()).collect::<Vec<_>>();
 
-            self.flags = 0;
+            self.flags = flags.bits();
             let len = len_result(SoapySDRDevice_readStream(
                 self.device.inner.ptr,
                 self.handle,
@@ -1017,11 +1047,42 @@ impl<E: StreamSample> RxStream<E> {
                 timeout_us as _
             ))?;
 
-            Ok(len as usize)
+            Ok(StreamResult{
+                len: len as usize,
+                // from_bits returns None if any unknown bits are set.
+                // Take only the known flags. Exclude SOAPY_SDR_HAS_TIME
+                // since that information is available in the time field.
+                // This way unwrap() should never panic here.
+                flags: StreamFlags::from_bits(self.flags & (0
+                    | SOAPY_SDR_END_BURST      as i32
+                    | SOAPY_SDR_END_ABRUPT     as i32
+                    | SOAPY_SDR_ONE_PACKET     as i32
+                    | SOAPY_SDR_MORE_FRAGMENTS as i32
+                    | SOAPY_SDR_WAIT_TRIGGER   as i32
+                    )).unwrap(),
+                time: if (self.flags & SOAPY_SDR_HAS_TIME as i32) != 0 { Some(self.time_ns) } else { None },
+            })
         }
     }
 
+    /// Read samples from the stream into the provided buffers.
+    ///
+    /// `buffers` contains one destination slice for each channel of this stream.
+    ///
+    /// Returns the number of samples read, which may be smaller than the size of the passed arrays.
+    ///
+    /// # Panics
+    ///  * If `buffers` is not the same length as the `channels` array passed to `Device::rx_stream`.
+    pub fn read(&mut self, buffers: &mut [&mut [E]], timeout_us: i64) -> Result<usize, Error> {
+        Ok(self.read_with_stream_result(buffers, StreamFlags::default(), timeout_us)?.len)
+    }
+
     /// Return timestamp of the last successful `read()` operation.
+    ///
+    /// Note that this provides no way to know whether the last read included a timestamp or not.
+    /// If it did not, the return value is unspecified.
+    /// Due to this limitation, using time_ns() is not recommended for most applications.
+    /// Prefer using read_with_stream_result() instead.
     pub fn time_ns(&self) -> i64 {
         self.time_ns
     }
